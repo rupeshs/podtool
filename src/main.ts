@@ -17,6 +17,7 @@ import { escapeHtml, formatBytes, formatRelativeTime } from "./format";
 import { ThemePref, cycleTheme, getThemePref, initTheme } from "./theme";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 initTheme();
 
@@ -31,6 +32,7 @@ const VIEW_TITLES: Record<View, string> = {
   networks: "Networks",
 };
 const PROTECTED_NETWORKS = new Set(["podman", "host", "none"]);
+const GITHUB_REPO = "rupeshs/podtool";
 
 let currentView: View = "containers";
 let containers: ContainerSummary[] = [];
@@ -41,6 +43,11 @@ let searchQuery = "";
 let statusInfo: StatusInfo | null = null;
 let loadingContent = true;
 let busyIds = new Set<string>();
+let selectedContainerIds = new Set<string>();
+let selectedImageIds = new Set<string>();
+let selectedVolumeNames = new Set<string>();
+let selectedNetworkKeys = new Set<string>();
+let updateInfo: { version: string; url: string } | null = null;
 
 const contentEl = () => document.getElementById("content")!;
 const viewTitleEl = () => document.getElementById("view-title")!;
@@ -52,11 +59,17 @@ function main(): void {
   wireStatusPill();
   wireThemeToggle();
   wireAbout();
+  wireContextMenu();
 
   void refreshStatus();
   void loadCurrentView();
+  void checkForUpdate();
 
   window.setInterval(() => void refreshStatus(), STATUS_POLL_MS);
+}
+
+function wireContextMenu(): void {
+  window.addEventListener("contextmenu", (e) => e.preventDefault());
 }
 
 document.addEventListener("DOMContentLoaded", main);
@@ -73,6 +86,10 @@ function wireNav(): void {
       currentView = view;
       searchQuery = "";
       (document.getElementById("search-input") as HTMLInputElement).value = "";
+      selectedContainerIds.clear();
+      selectedImageIds.clear();
+      selectedVolumeNames.clear();
+      selectedNetworkKeys.clear();
 
       document
         .querySelectorAll(".nav-item")
@@ -123,7 +140,19 @@ function renderThemeToggle(btn: HTMLButtonElement, pref: ThemePref): void {
 
 function wireAbout(): void {
   document.getElementById("brand-btn")?.addEventListener("click", () => void openAboutModal());
+  document.getElementById("about-btn")?.addEventListener("click", () => void openAboutModal());
   void listen("show-about", () => void openAboutModal());
+  void showAppVersion();
+}
+
+async function showAppVersion(): Promise<void> {
+  try {
+    const version = await getVersion();
+    const el = document.getElementById("brand-version");
+    if (el) el.textContent = `v${version}`;
+  } catch {
+    // no-op
+  }
 }
 
 async function openAboutModal(): Promise<void> {
@@ -133,6 +162,10 @@ async function openAboutModal(): Promise<void> {
   } catch {
     version = "";
   }
+
+  const updateHtml = updateInfo
+    ? `<p class="about-update"><span data-icon="chevronUp"></span> Version ${escapeHtml(updateInfo.version)} is available.</p>`
+    : "";
 
   const bodyHtml = `
     <div class="about-header">
@@ -144,8 +177,45 @@ async function openAboutModal(): Promise<void> {
     </div>
     <p>A lightweight desktop UI for managing Podman containers, images, volumes, and networks.</p>
     <p>Licensed under the MIT License.</p>
+    <p class="about-copyright">&copy; 2026 Rupesh Sreeraman</p>
+    ${updateHtml}
   `;
-  openModal({ title: "About", bodyHtml });
+  const footerHtml = updateInfo
+    ? `<button class="btn primary" data-act="download-update" type="button">Download update</button>`
+    : "";
+
+  const { root } = openModal({ title: "About", bodyHtml, footerHtml });
+  root.querySelector('[data-act="download-update"]')?.addEventListener("click", () => {
+    if (updateInfo) void openUrl(updateInfo.url);
+  });
+}
+
+async function checkForUpdate(): Promise<void> {
+  try {
+    const current = await getVersion();
+    const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const latest = String(data.tag_name ?? "").replace(/^v/, "");
+    const url = String(data.html_url ?? `https://github.com/${GITHUB_REPO}/releases/latest`);
+    if (latest && compareVersions(latest, current) > 0) {
+      updateInfo = { version: latest, url };
+      document.getElementById("update-dot")?.removeAttribute("hidden");
+      document.getElementById("update-dot-footer")?.removeAttribute("hidden");
+    }
+  } catch {
+    // best-effort; ignore network/API failures
+  }
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,12 +415,16 @@ async function loadCurrentView(): Promise<void> {
   try {
     if (currentView === "containers") {
       containers = await api.listContainers();
+      pruneSelection(selectedContainerIds, containers.map((c) => c.id));
     } else if (currentView === "images") {
       images = await api.listImages();
+      pruneSelection(selectedImageIds, images.map((i) => i.id));
     } else if (currentView === "volumes") {
       volumes = await api.listVolumes();
+      pruneSelection(selectedVolumeNames, volumes.map((v) => v.name));
     } else {
       networks = await api.listNetworks();
+      pruneSelection(selectedNetworkKeys, networks.map((n) => n.id || n.name));
     }
     if (statusInfo && !statusInfo.connected) {
       statusInfo = { ...statusInfo, connected: true, message: null };
@@ -368,6 +442,13 @@ async function loadCurrentView(): Promise<void> {
   } finally {
     loadingContent = false;
     renderContent();
+  }
+}
+
+function pruneSelection(selected: Set<string>, liveIds: string[]): void {
+  const live = new Set(liveIds);
+  for (const id of selected) {
+    if (!live.has(id)) selected.delete(id);
   }
 }
 
@@ -492,8 +573,10 @@ function renderContainers(): void {
       actions.push(actionBtn("logs", "logs", "Logs", isBusy));
       actions.push(actionBtn("remove", "trash", "Remove", isBusy, true));
 
+      const isSelected = selectedContainerIds.has(c.id);
       return `
-        <tr data-id="${escapeHtml(c.id)}">
+        <tr data-id="${escapeHtml(c.id)}" class="${isSelected ? "is-selected" : ""}">
+          <td class="cell-select"><input type="checkbox" class="row-select" ${isSelected ? "checked" : ""} ${isBusy ? "disabled" : ""} /></td>
           <td class="cell-primary">${escapeHtml(c.name)}</td>
           <td class="cell-dim">${escapeHtml(c.image)}</td>
           <td>${badge(c.state)}</td>
@@ -504,10 +587,15 @@ function renderContainers(): void {
     })
     .join("");
 
+  const allSelected = filtered.length > 0 && filtered.every((c) => selectedContainerIds.has(c.id));
+  const someSelected = filtered.some((c) => selectedContainerIds.has(c.id));
+
   contentEl().innerHTML = `
+    ${bulkBarHtml(selectedContainerIds.size, "container")}
     <table class="data-table">
       <thead>
         <tr>
+          <th class="th-select"><input type="checkbox" id="select-all-containers" ${allSelected ? "checked" : ""} /></th>
           <th>Name</th>
           <th>Image</th>
           <th>State</th>
@@ -520,7 +608,9 @@ function renderContainers(): void {
     </table>`;
 
   mountIcons(contentEl());
-  wireContainerRows();
+  const selectAll = document.getElementById("select-all-containers") as HTMLInputElement | null;
+  if (selectAll) selectAll.indeterminate = someSelected && !allSelected;
+  wireContainerRows(filtered);
 }
 
 function renderImages(): void {
@@ -553,8 +643,10 @@ function renderImages(): void {
     .map((img) => {
       const isBusy = busyIds.has(img.id);
       const created = formatRelativeTime(img.createdAt);
+      const isSelected = selectedImageIds.has(img.id);
       return `
-        <tr data-id="${escapeHtml(img.id)}">
+        <tr data-id="${escapeHtml(img.id)}" class="${isSelected ? "is-selected" : ""}">
+          <td class="cell-select"><input type="checkbox" class="row-select" ${isSelected ? "checked" : ""} ${isBusy ? "disabled" : ""} /></td>
           <td class="cell-primary">${escapeHtml(img.repoTags)}</td>
           <td class="cell-mono">${escapeHtml(img.shortId)}</td>
           <td class="cell-dim">${formatBytes(img.sizeBytes)}</td>
@@ -565,10 +657,15 @@ function renderImages(): void {
     })
     .join("");
 
+  const allSelected = filtered.length > 0 && filtered.every((img) => selectedImageIds.has(img.id));
+  const someSelected = filtered.some((img) => selectedImageIds.has(img.id));
+
   contentEl().innerHTML = `
+    ${bulkBarHtml(selectedImageIds.size, "image")}
     <table class="data-table">
       <thead>
         <tr>
+          <th class="th-select"><input type="checkbox" id="select-all-images" ${allSelected ? "checked" : ""} /></th>
           <th>Repository : Tag</th>
           <th>Image ID</th>
           <th>Size</th>
@@ -581,7 +678,9 @@ function renderImages(): void {
     </table>`;
 
   mountIcons(contentEl());
-  wireImageRows();
+  const selectAll = document.getElementById("select-all-images") as HTMLInputElement | null;
+  if (selectAll) selectAll.indeterminate = someSelected && !allSelected;
+  wireImageRows(filtered);
 }
 
 function renderVolumes(): void {
@@ -614,8 +713,10 @@ function renderVolumes(): void {
     .map((v) => {
       const isBusy = busyIds.has(v.name);
       const created = formatRelativeTime(v.createdAt);
+      const isSelected = selectedVolumeNames.has(v.name);
       return `
-        <tr data-id="${escapeHtml(v.name)}">
+        <tr data-id="${escapeHtml(v.name)}" class="${isSelected ? "is-selected" : ""}">
+          <td class="cell-select"><input type="checkbox" class="row-select" ${isSelected ? "checked" : ""} ${isBusy ? "disabled" : ""} /></td>
           <td class="cell-primary">${escapeHtml(v.name)}</td>
           <td class="cell-dim">${escapeHtml(v.driver || "—")}</td>
           <td class="cell-dim" title="${escapeHtml(created.title)}">${escapeHtml(created.text)}</td>
@@ -624,10 +725,15 @@ function renderVolumes(): void {
     })
     .join("");
 
+  const allSelected = filtered.length > 0 && filtered.every((v) => selectedVolumeNames.has(v.name));
+  const someSelected = filtered.some((v) => selectedVolumeNames.has(v.name));
+
   contentEl().innerHTML = `
+    ${bulkBarHtml(selectedVolumeNames.size, "volume")}
     <table class="data-table">
       <thead>
         <tr>
+          <th class="th-select"><input type="checkbox" id="select-all-volumes" ${allSelected ? "checked" : ""} /></th>
           <th>Name</th>
           <th>Driver</th>
           <th>Created</th>
@@ -638,7 +744,9 @@ function renderVolumes(): void {
     </table>`;
 
   mountIcons(contentEl());
-  wireVolumeRows();
+  const selectAll = document.getElementById("select-all-volumes") as HTMLInputElement | null;
+  if (selectAll) selectAll.indeterminate = someSelected && !allSelected;
+  wireVolumeRows(filtered);
 }
 
 function renderNetworks(): void {
@@ -680,8 +788,11 @@ function renderNetworks(): void {
         true
       );
       const inspectBtn = actionBtn("inspect", "info", "Details", isBusy);
+      const key = n.id || n.name;
+      const isSelected = selectedNetworkKeys.has(key);
       return `
-        <tr data-id="${escapeHtml(n.id || n.name)}">
+        <tr data-id="${escapeHtml(key)}" class="${isSelected ? "is-selected" : ""}">
+          <td class="cell-select"><input type="checkbox" class="row-select" ${isSelected ? "checked" : ""} ${isBusy || isProtected ? "disabled" : ""} /></td>
           <td class="cell-primary">${escapeHtml(n.name)}</td>
           <td class="cell-dim">${escapeHtml(n.driver || "—")}</td>
           <td class="cell-dim">${escapeHtml(n.subnets || "—")}</td>
@@ -692,10 +803,16 @@ function renderNetworks(): void {
     })
     .join("");
 
+  const selectable = filtered.filter((n) => !PROTECTED_NETWORKS.has(n.name));
+  const allSelected = selectable.length > 0 && selectable.every((n) => selectedNetworkKeys.has(n.id || n.name));
+  const someSelected = selectable.some((n) => selectedNetworkKeys.has(n.id || n.name));
+
   contentEl().innerHTML = `
+    ${bulkBarHtml(selectedNetworkKeys.size, "network")}
     <table class="data-table">
       <thead>
         <tr>
+          <th class="th-select"><input type="checkbox" id="select-all-networks" ${allSelected ? "checked" : ""} ${selectable.length === 0 ? "disabled" : ""} /></th>
           <th>Name</th>
           <th>Driver</th>
           <th>Subnet</th>
@@ -708,7 +825,9 @@ function renderNetworks(): void {
     </table>`;
 
   mountIcons(contentEl());
-  wireNetworkRows();
+  const selectAll = document.getElementById("select-all-networks") as HTMLInputElement | null;
+  if (selectAll) selectAll.indeterminate = someSelected && !allSelected;
+  wireNetworkRows(selectable);
 }
 
 function actionBtn(action: string, iconName: string, label: string, busy: boolean, danger = false): string {
@@ -716,6 +835,20 @@ function actionBtn(action: string, iconName: string, label: string, busy: boolea
     <button class="action-btn ${danger ? "danger" : ""}" data-action="${action}" title="${label}" ${busy ? "disabled" : ""} type="button">
       <span data-icon="${iconName}"></span>
     </button>`;
+}
+
+function bulkBarHtml(count: number, noun: string): string {
+  if (count === 0) return "";
+  return `
+    <div class="bulk-bar">
+      <span class="bulk-bar-count">${count} ${noun}${count === 1 ? "" : "s"} selected</span>
+      <div class="bulk-bar-actions">
+        <button class="btn" data-act="clear-selection" type="button">Clear</button>
+        <button class="btn danger" data-act="bulk-remove" type="button">
+          <span data-icon="trash"></span> Remove selected
+        </button>
+      </div>
+    </div>`;
 }
 
 function badge(state: string): string {
@@ -728,7 +861,7 @@ function badge(state: string): string {
 // Row wiring
 // ---------------------------------------------------------------------------
 
-function wireContainerRows(): void {
+function wireContainerRows(filtered: ContainerSummary[]): void {
   contentEl()
     .querySelectorAll<HTMLTableRowElement>("tbody tr")
     .forEach((row) => {
@@ -739,7 +872,77 @@ function wireContainerRows(): void {
       row.querySelectorAll<HTMLButtonElement>(".action-btn").forEach((btn) => {
         btn.addEventListener("click", () => void handleContainerAction(c, btn.dataset.action!));
       });
+
+      row.querySelector<HTMLInputElement>(".row-select")?.addEventListener("change", (e) => {
+        if ((e.target as HTMLInputElement).checked) selectedContainerIds.add(c.id);
+        else selectedContainerIds.delete(c.id);
+        renderContent();
+      });
     });
+
+  document.getElementById("select-all-containers")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    filtered.forEach((c) => {
+      if (checked) selectedContainerIds.add(c.id);
+      else selectedContainerIds.delete(c.id);
+    });
+    renderContent();
+  });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="clear-selection"]')
+    ?.addEventListener("click", () => {
+      selectedContainerIds.clear();
+      renderContent();
+    });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="bulk-remove"]')
+    ?.addEventListener("click", () => void handleBulkRemoveContainers());
+}
+
+async function handleBulkRemoveContainers(): Promise<void> {
+  const ids = Array.from(selectedContainerIds);
+  if (ids.length === 0) return;
+
+  const selected = containers.filter((c) => selectedContainerIds.has(c.id));
+  const runningCount = selected.filter((c) => c.state === "running").length;
+
+  const ok = await confirmDialog({
+    title: "Remove containers",
+    message:
+      runningCount > 0
+        ? `Remove ${ids.length} container${ids.length === 1 ? "" : "s"}? ${runningCount} of these are running and will be force-stopped and removed. This can't be undone.`
+        : `Remove ${ids.length} container${ids.length === 1 ? "" : "s"}? This can't be undone.`,
+    confirmLabel: "Remove",
+    danger: true,
+  });
+  if (!ok) return;
+
+  ids.forEach((id) => busyIds.add(id));
+  renderContent();
+
+  let failures = 0;
+  for (const id of ids) {
+    const c = containers.find((x) => x.id === id);
+    try {
+      await api.removeContainer(id, c?.state === "running");
+      containers = containers.filter((x) => x.id !== id);
+      selectedContainerIds.delete(id);
+    } catch (e) {
+      failures++;
+      toast(errMessage(e), "error");
+    } finally {
+      busyIds.delete(id);
+    }
+  }
+
+  renderContent();
+  if (failures === 0) {
+    toast(`Removed ${ids.length} container${ids.length === 1 ? "" : "s"}`);
+  } else if (failures < ids.length) {
+    toast(`Removed ${ids.length - failures}/${ids.length} containers`, "error");
+  }
 }
 
 async function handleContainerAction(c: ContainerSummary, action: string): Promise<void> {
@@ -789,7 +992,7 @@ async function handleContainerAction(c: ContainerSummary, action: string): Promi
   });
 }
 
-function wireImageRows(): void {
+function wireImageRows(filtered: ImageSummary[]): void {
   contentEl()
     .querySelectorAll<HTMLTableRowElement>("tbody tr")
     .forEach((row) => {
@@ -800,7 +1003,76 @@ function wireImageRows(): void {
       row.querySelectorAll<HTMLButtonElement>(".action-btn").forEach((btn) => {
         btn.addEventListener("click", () => void handleImageAction(img, btn.dataset.action!));
       });
+
+      row.querySelector<HTMLInputElement>(".row-select")?.addEventListener("change", (e) => {
+        if ((e.target as HTMLInputElement).checked) selectedImageIds.add(img.id);
+        else selectedImageIds.delete(img.id);
+        renderContent();
+      });
     });
+
+  document.getElementById("select-all-images")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    filtered.forEach((img) => {
+      if (checked) selectedImageIds.add(img.id);
+      else selectedImageIds.delete(img.id);
+    });
+    renderContent();
+  });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="clear-selection"]')
+    ?.addEventListener("click", () => {
+      selectedImageIds.clear();
+      renderContent();
+    });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="bulk-remove"]')
+    ?.addEventListener("click", () => void handleBulkRemoveImages());
+}
+
+async function handleBulkRemoveImages(): Promise<void> {
+  const ids = Array.from(selectedImageIds);
+  if (ids.length === 0) return;
+
+  const selected = images.filter((img) => selectedImageIds.has(img.id));
+  const inUseCount = selected.filter((img) => img.containers > 0).length;
+
+  const ok = await confirmDialog({
+    title: "Remove images",
+    message:
+      inUseCount > 0
+        ? `Remove ${ids.length} image${ids.length === 1 ? "" : "s"}? ${inUseCount} of these are still used by containers and will fail unless those containers are removed first. This can't be undone.`
+        : `Remove ${ids.length} image${ids.length === 1 ? "" : "s"}? This can't be undone.`,
+    confirmLabel: "Remove",
+    danger: true,
+  });
+  if (!ok) return;
+
+  ids.forEach((id) => busyIds.add(id));
+  renderContent();
+
+  let failures = 0;
+  for (const id of ids) {
+    try {
+      await api.removeImage(id, false);
+      images = images.filter((x) => x.id !== id);
+      selectedImageIds.delete(id);
+    } catch (e) {
+      failures++;
+      toast(errMessage(e), "error");
+    } finally {
+      busyIds.delete(id);
+    }
+  }
+
+  renderContent();
+  if (failures === 0) {
+    toast(`Removed ${ids.length} image${ids.length === 1 ? "" : "s"}`);
+  } else if (failures < ids.length) {
+    toast(`Removed ${ids.length - failures}/${ids.length} images`, "error");
+  }
 }
 
 async function handleImageAction(img: ImageSummary, action: string): Promise<void> {
@@ -833,7 +1105,7 @@ async function handleImageAction(img: ImageSummary, action: string): Promise<voi
   });
 }
 
-function wireVolumeRows(): void {
+function wireVolumeRows(filtered: VolumeSummary[]): void {
   contentEl()
     .querySelectorAll<HTMLTableRowElement>("tbody tr")
     .forEach((row) => {
@@ -844,7 +1116,70 @@ function wireVolumeRows(): void {
       row.querySelectorAll<HTMLButtonElement>(".action-btn").forEach((btn) => {
         btn.addEventListener("click", () => void handleVolumeAction(v, btn.dataset.action!));
       });
+
+      row.querySelector<HTMLInputElement>(".row-select")?.addEventListener("change", (e) => {
+        if ((e.target as HTMLInputElement).checked) selectedVolumeNames.add(v.name);
+        else selectedVolumeNames.delete(v.name);
+        renderContent();
+      });
     });
+
+  document.getElementById("select-all-volumes")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    filtered.forEach((v) => {
+      if (checked) selectedVolumeNames.add(v.name);
+      else selectedVolumeNames.delete(v.name);
+    });
+    renderContent();
+  });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="clear-selection"]')
+    ?.addEventListener("click", () => {
+      selectedVolumeNames.clear();
+      renderContent();
+    });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="bulk-remove"]')
+    ?.addEventListener("click", () => void handleBulkRemoveVolumes());
+}
+
+async function handleBulkRemoveVolumes(): Promise<void> {
+  const names = Array.from(selectedVolumeNames);
+  if (names.length === 0) return;
+
+  const ok = await confirmDialog({
+    title: "Remove volumes",
+    message: `Remove ${names.length} volume${names.length === 1 ? "" : "s"}? Any data they hold will be lost. This can't be undone.`,
+    confirmLabel: "Remove",
+    danger: true,
+  });
+  if (!ok) return;
+
+  names.forEach((name) => busyIds.add(name));
+  renderContent();
+
+  let failures = 0;
+  for (const name of names) {
+    try {
+      await api.removeVolume(name, false);
+      volumes = volumes.filter((x) => x.name !== name);
+      selectedVolumeNames.delete(name);
+    } catch (e) {
+      failures++;
+      toast(errMessage(e), "error");
+    } finally {
+      busyIds.delete(name);
+    }
+  }
+
+  renderContent();
+  if (failures === 0) {
+    toast(`Removed ${names.length} volume${names.length === 1 ? "" : "s"}`);
+  } else if (failures < names.length) {
+    toast(`Removed ${names.length - failures}/${names.length} volumes`, "error");
+  }
 }
 
 async function handleVolumeAction(v: VolumeSummary, action: string): Promise<void> {
@@ -874,7 +1209,7 @@ async function handleVolumeAction(v: VolumeSummary, action: string): Promise<voi
   });
 }
 
-function wireNetworkRows(): void {
+function wireNetworkRows(selectable: NetworkSummary[]): void {
   contentEl()
     .querySelectorAll<HTMLTableRowElement>("tbody tr")
     .forEach((row) => {
@@ -885,7 +1220,74 @@ function wireNetworkRows(): void {
       row.querySelectorAll<HTMLButtonElement>(".action-btn").forEach((btn) => {
         btn.addEventListener("click", () => void handleNetworkAction(n, btn.dataset.action!));
       });
+
+      row.querySelector<HTMLInputElement>(".row-select")?.addEventListener("change", (e) => {
+        const key = n.id || n.name;
+        if ((e.target as HTMLInputElement).checked) selectedNetworkKeys.add(key);
+        else selectedNetworkKeys.delete(key);
+        renderContent();
+      });
     });
+
+  document.getElementById("select-all-networks")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    selectable.forEach((n) => {
+      const key = n.id || n.name;
+      if (checked) selectedNetworkKeys.add(key);
+      else selectedNetworkKeys.delete(key);
+    });
+    renderContent();
+  });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="clear-selection"]')
+    ?.addEventListener("click", () => {
+      selectedNetworkKeys.clear();
+      renderContent();
+    });
+
+  contentEl()
+    .querySelector('.bulk-bar [data-act="bulk-remove"]')
+    ?.addEventListener("click", () => void handleBulkRemoveNetworks());
+}
+
+async function handleBulkRemoveNetworks(): Promise<void> {
+  const keys = Array.from(selectedNetworkKeys);
+  if (keys.length === 0) return;
+
+  const ok = await confirmDialog({
+    title: "Remove networks",
+    message: `Remove ${keys.length} network${keys.length === 1 ? "" : "s"}? Containers attached to them may lose connectivity. This can't be undone.`,
+    confirmLabel: "Remove",
+    danger: true,
+  });
+  if (!ok) return;
+
+  keys.forEach((key) => busyIds.add(key));
+  renderContent();
+
+  let failures = 0;
+  for (const key of keys) {
+    const n = networks.find((x) => (x.id || x.name) === key);
+    if (!n) continue;
+    try {
+      await api.removeNetwork(n.name, false);
+      networks = networks.filter((x) => (x.id || x.name) !== key);
+      selectedNetworkKeys.delete(key);
+    } catch (e) {
+      failures++;
+      toast(errMessage(e), "error");
+    } finally {
+      busyIds.delete(key);
+    }
+  }
+
+  renderContent();
+  if (failures === 0) {
+    toast(`Removed ${keys.length} network${keys.length === 1 ? "" : "s"}`);
+  } else if (failures < keys.length) {
+    toast(`Removed ${keys.length - failures}/${keys.length} networks`, "error");
+  }
 }
 
 async function handleNetworkAction(n: NetworkSummary, action: string): Promise<void> {
