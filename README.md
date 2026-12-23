@@ -1,54 +1,116 @@
-<p align="center">
-  <img src="assets/logo.png" width="96" alt="PodTool logo">
-</p>
+<div align="center">
 
-<h1 align="center">PodTool</h1>
+<img src="assets/logo.png" width="112" alt="PodTool logo">
 
-A modern, lightweight, cross-platform desktop app for managing [Podman](https://podman.io) containers, images, volumes, and networks.
+# PodTool
 
-![PodTool screenshot](assets/screenshot.jpg)
+**A fast, lightweight desktop app for managing [Podman](https://podman.io) containers, images, volumes, and networks.**
 
-## Features
+[![Release](https://img.shields.io/github/v/release/rupeshs/podtool?style=flat-square&color=7c6cf6)](https://github.com/rupeshs/podtool/releases/latest)
+[![License](https://img.shields.io/github/license/rupeshs/podtool?style=flat-square&color=7c6cf6)](./LICENSE)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-7c6cf6?style=flat-square)](#-download)
+[![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%20v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
 
-- **Lightweight** — a native OS webview via Tauri, not Electron/bundled Chromium; the whole app is a single binary under 10 MB with no background daemon of its own.
-- **Containers, Images, Volumes, Networks** in one place, with start/stop/restart, remove, and a live log viewer (with search and match highlighting) for containers.
-- **Clean up** unused containers, images, volumes, and networks in one action.
-- **Connection-aware UI** — shows Podman's client version, and offers to start the Podman machine for you if it isn't running.
-- **System tray** — closing the window minimizes to tray instead of quitting; single-instance, so relaunching just refocuses the existing window.
-- **Light / dark / system theme**, persisted across restarts.
+[Features](#-features) • [Download](#-download) • [Getting started](#-getting-started) • [Development](#-development)
 
-## Requirements
+<br>
 
-- [Podman](https://podman.io/docs/installation) installed and available on your `PATH`.
+<img src="assets/screenshot.jpg" width="850" alt="PodTool showing a list of containers">
 
-## Development
+</div>
 
-Requires [Node.js](https://nodejs.org) and the [Rust toolchain](https://www.rust-lang.org/tools/install) (plus the platform prerequisites for Tauri — see the [Tauri prerequisites guide](https://tauri.app/start/prerequisites/)).
+## ✨ Features
+
+- 📦 **Containers** — start, stop, restart, and remove
+- 💾 **Images, volumes, and networks** — browse, filter, and remove
+- 📜 **Logs** — search with match highlighting
+- 📊 **Live stats** — CPU, memory, network I/O, and disk I/O per container
+- 🔍 **Inspect** — readable details for any resource, plus raw JSON
+- ✅ **Bulk actions** — select multiple items and remove them together
+- 🧹 **Clean up** — clear unused containers, images, volumes, and networks in one action
+- 🔌 **Podman machine** — start it right from the app
+- 🌗 **Themes** — light, dark, or follow the system
+- 🔔 **Tray and updates** — minimizes to the tray and tells you about new versions
+- 🪶 **Lightweight** — a single binary under 10 MB, with no Electron
+
+## 📥 Download
+
+| Platform | Get PodTool |
+| --- | --- |
+| **Windows** | [Installer or portable `.exe`](https://github.com/rupeshs/podtool/releases/latest) |
+| **Linux** | [`.AppImage`, `.deb`, or `.rpm`](https://github.com/rupeshs/podtool/releases/latest) |
+| **macOS** | No prebuilt download yet, [build from source](#-development) |
+
+## 🚀 Getting started
+
+PodTool only needs the **Podman CLI** on your `PATH`. Podman Desktop is not required.
+
+### Windows
+
+**1. Install the Podman CLI**
+
+```powershell
+winget install -e --id Podman.CLI
+```
+
+**2. Create the Podman machine** (one time only, in a **new** terminal)
+
+```powershell
+podman machine init
+```
+
+**3. Open PodTool** and click **Start Podman Machine**.
+
+> [!NOTE]
+> Podman on Windows runs containers in WSL 2. If WSL isn't installed yet, run `wsl --install --no-distribution` in an administrator terminal and reboot before step 2.
+
+### Linux and macOS
+
+Install Podman using the [official instructions](https://podman.io/docs/installation), then open PodTool. On macOS, run `podman machine init` once first.
+
+## 💻 Development
+
+You'll need [Node.js](https://nodejs.org), [Rust](https://www.rust-lang.org/tools/install), and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform.
 
 ```bash
+git clone https://github.com/rupeshs/podtool.git
+cd podtool
 npm install
-npm run tauri dev            # run in dev mode with hot reload
+npm run tauri dev
 ```
 
-### Building
+<details>
+<summary><b>Building a release</b></summary>
+
+<br>
 
 ```bash
-npm run tauri build -- --no-bundle   # release binary only, no installer
-npm run tauri build                  # release binary + OS installer (.msi/.exe/.dmg/.deb/...)
+npm run tauri build -- --no-bundle   # binary only, no installer
+npm run tauri build                  # binary + OS installer
 ```
 
-The first `npm run tauri build` (without `--no-bundle`) needs to download the WiX Toolset and NSIS to build a Windows installer. If that download times out on your network, use `--no-bundle` to get a working `target/release/podtool` binary without it.
+On Windows, the first full build downloads the WiX Toolset and NSIS to create the installers. If that download times out, use `--no-bundle` to get a working binary in `src-tauri/target/release/`.
 
-### Other useful commands
+</details>
+
+<details>
+<summary><b>Checking your changes</b></summary>
+
+<br>
 
 ```bash
-cd src-tauri && cargo check   # typecheck the Rust backend
 npx tsc --noEmit              # typecheck the frontend
+cd src-tauri && cargo check   # typecheck the Rust backend
 ```
 
-There's no automated test suite yet — verification is via the commands above plus manually exercising the built app against a real Podman install.
+There's no automated test suite yet, so please also try your changes in the app against a real Podman install.
 
+</details>
 
-## License
+## 🤝 Contributing
 
-[MIT](./LICENSE)
+Bug reports, ideas, and pull requests are welcome. [Open an issue](https://github.com/rupeshs/podtool/issues) to get started.
+
+## 📄 License
+
+Released under the [MIT License](./LICENSE).
